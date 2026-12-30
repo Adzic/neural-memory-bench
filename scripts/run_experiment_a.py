@@ -192,10 +192,11 @@ def _pretrain_or_load_checkpoint(
         warmup_steps=int(args.warmup_steps),
         seed=seed,
         device=device,
-        log_every=max(1, int(args.train_steps) // 5),
+        log_every=max(1, min(100, int(args.train_steps) // 5)),
         stage1_frac=float(args.stage1_frac),
         lm_loss_weight=float(args.lm_loss_weight),
         bf16=bool(args.bf16),
+        verbose=True,
     )
 
     val_wc = evaluate_suite(
@@ -495,7 +496,8 @@ def _print_pilot_gates(
     for key, meta in train_metas.items():
         wc = meta["val_within_chunk_no_update"]
         toks = meta["train_summary"]["total_tokens_trained"]
-        print(f"{key:<38} {toks:>10,} {wc['exact_match_acc']:>8.4f} {wc['ce']:>8.3f}")
+        note = " (no attn)" if key.startswith("hope_selfmod") else ""
+        print(f"{key + note:<48} {toks:>10,} {wc['exact_match_acc']:>8.4f} {wc['ce']:>8.3f}")
 
     print("\n=== PILOT GATE 2: Short-Lag (lag=128) Recall vs Chance & no_update ===")
     print(f"{'Arm':<38} {'Lag128':>8} {'NoUpd':>8} {'Lift':>8} {'Chance':>8} {'Edge':>6}")
@@ -515,7 +517,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--output-dir", type=Path, default=Path("runs/exp_a"))
     ap.add_argument("--train-steps", type=int, default=900)
     ap.add_argument("--batch-size", type=int, default=32)
-    ap.add_argument("--selfmod-batch-size", type=int, default=4)
+    ap.add_argument("--selfmod-batch-size", type=int, default=8)
     ap.add_argument("--lr", type=float, default=5e-4)
     ap.add_argument("--weight-decay", type=float, default=0.05)
     ap.add_argument("--warmup-steps", type=int, default=40)

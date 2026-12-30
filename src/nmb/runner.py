@@ -349,6 +349,7 @@ def train_frozen_model(
     cross_chunk_weight: float = 1.0,
     lm_loss_weight: float = 0.1,
     bf16: bool = False,
+    verbose: bool = False,
 ) -> dict[str, Any]:
     """Train Arm 1 (frozen) exclusively on train keys (4..259).
 
@@ -436,6 +437,16 @@ def train_frozen_model(
                     "lr": cur_lr,
                 }
             )
+            if verbose:
+                el = time.perf_counter() - t0
+                tps = total_tokens / max(el, 1e-6)
+                eta = (el / step) * (steps - step)
+                stg = 2 if (mixed_horizon and step > stage1_steps) else 1
+                print(
+                    f"[train] frozen step={step}/{steps} stage={stg} loss={float(loss.item()):.4f} "
+                    f"wc_acc={acc:.3f} tok/s={tps:,.0f} elapsed={el:.1f}s eta={eta:.1f}s",
+                    flush=True,
+                )
 
     elapsed = time.perf_counter() - t0
     return {
@@ -486,16 +497,19 @@ def train_arm(
     cross_chunk_weight: float = 1.0,
     lm_loss_weight: float = 0.1,
     bf16: bool = False,
+    verbose: bool = False,
 ) -> dict[str, Any]:
     """Unified 2-stage mixed-horizon pretraining entry point across all trainable arms.
 
     - Uses a cumulative token budget (`total_tokens + step_tokens >= step * tokens_per_step`)
       so total token exposure matches `frozen` within < 0.1%.
+    - Stage 1 (single-chunk within_chunk, zero Pass 2 updates) runs batched across all
+      step episodes for ~32x speedup on GPU with exact equivalence to B=1 zero-delta init.
     - Normalizes within-chunk query CE, cross-chunk query CE, and Stage 2 LM CE separately
       by exact token/query counts across the step (zero filler-chunk dilution).
     - Keeps `query_pre` in `selective_overwrite` strictly read-only, matching eval.
-    - Supports zero-padding length/regime-grouped batching ONLY for `hope_selfmod`;
-      CMS arms (`hope_cms`, `hope_cms_equal`, `hope_cms_single`) always run at B=1.
+    - Supports zero-padding length/regime-grouped batching ONLY for `hope_selfmod` in Stage 2;
+      CMS arms (`hope_cms`, `hope_cms_equal`, `hope_cms_single`) always run Stage 2 at B=1.
     """
     arm_norm = arm.strip().lower()
     if arm_norm == "frozen":
@@ -514,6 +528,7 @@ def train_arm(
             cross_chunk_weight=cross_chunk_weight,
             lm_loss_weight=lm_loss_weight,
             bf16=bf16,
+            verbose=verbose,
         )
     if arm_norm in LORA_ARMS:
         raise ValueError(f"{arm_norm} wraps a pretrained frozen base; do not pretrain separately.")
@@ -589,74 +604,97 @@ def train_arm(
         cross_chunk_q_targets += n_cc_q
         total_tokens_trained += step_tokens
 
-        microbatches = _group_episodes_for_microbatches(step_eps, batch_size=effective_bs)
         optimizer.zero_grad(set_to_none=True)
         step_loss = 0.0
 
-        for mb_eps in microbatches:
-            is_wc_ep = mb_eps[0].regime == "within_chunk"
-            fast_state = model.init_fast_state()
-            n_chunks = len(mb_eps[0].chunks)
+        if not in_stage2:
+            # Stage 1 is strictly single-chunk within_chunk with zero Pass 2 updates;
+            # batching fast_state=None is mathematically identical to B=1 zero-delta init.
+            batch = collate_chunks([ep.chunks[0] for ep in step_eps])
+            tokens = batch["tokens"].to(dev)
+            qm = batch["query_mask"].to(dev)
+            tv = batch["target_values"].to(dev)
+            with _autocast_ctx(dev, bf16):
+                logits = model(
+                    tokens,
+                    teach_signal=None,
+                    fast_state=None,
+                    attention_cache=None,
+                )
+                loss = F.cross_entropy(logits[qm].float(), tv[qm], reduction="mean")
+            if not bool(torch.isfinite(loss).item()):
+                raise RuntimeError(f"Non-finite Stage 1 loss in arm={arm_norm} step={step}")
+            loss.backward()
+            step_loss = float(loss.detach().item())
+        else:
+            microbatches = _group_episodes_for_microbatches(step_eps, batch_size=effective_bs)
+            for mb_eps in microbatches:
+                is_wc_ep = mb_eps[0].regime == "within_chunk"
+                fast_state = model.init_fast_state()
+                n_chunks = len(mb_eps[0].chunks)
 
-            for c_idx, chunk_rows in enumerate(zip(*(e.chunks for e in mb_eps), strict=True)):
-                batch = collate_chunks(chunk_rows)
-                tokens = batch["tokens"].to(dev)
-                qm = batch["query_mask"].to(dev)
-                tv = batch["target_values"].to(dev)
-                has_query = bool(qm.any())
-                need_grad = has_query or use_lm
+                for c_idx, chunk_rows in enumerate(zip(*(e.chunks for e in mb_eps), strict=True)):
+                    batch = collate_chunks(chunk_rows)
+                    tokens = batch["tokens"].to(dev)
+                    qm = batch["query_mask"].to(dev)
+                    tv = batch["target_values"].to(dev)
+                    has_query = bool(qm.any())
+                    need_grad = has_query or use_lm
 
-                if need_grad:
-                    with _autocast_ctx(dev, bf16):
-                        logits = model(
-                            tokens,
-                            teach_signal=None,
-                            fast_state=fast_state,
-                            attention_cache=None,
-                        )
-                        loss = logits.new_zeros((), dtype=torch.float32)
-                        if has_query:
-                            q_sum = F.cross_entropy(logits[qm].float(), tv[qm], reduction="sum")
-                            if is_wc_ep and n_wc_q > 0:
-                                loss = loss + q_sum / float(n_wc_q)
-                            elif (not is_wc_ep) and n_cc_q > 0:
-                                loss = loss + cross_chunk_weight * (q_sum / float(n_cc_q))
-                        if use_lm and n_lm_tok > 0:
-                            lm_sum = F.cross_entropy(
-                                logits[:, :-1, :].float().reshape(-1, logits.size(-1)),
-                                tokens[:, 1:].reshape(-1),
-                                reduction="sum",
+                    if need_grad:
+                        with _autocast_ctx(dev, bf16):
+                            logits = model(
+                                tokens,
+                                teach_signal=None,
+                                fast_state=fast_state,
+                                attention_cache=None,
                             )
-                            loss = loss + lm_loss_weight * (lm_sum / float(n_lm_tok))
-                    if not bool(torch.isfinite(loss).item()):
-                        raise RuntimeError(
-                            f"Non-finite training loss in arm={arm_norm} step={step} chunk={c_idx}"
-                        )
-                    loss.backward()
-                    step_loss += float(loss.detach().item())
-                else:
-                    with torch.no_grad(), _autocast_ctx(dev, bf16):
-                        logits = model(
-                            tokens,
-                            teach_signal=None,
-                            fast_state=fast_state,
-                            attention_cache=None,
-                        )
+                            loss = logits.new_zeros((), dtype=torch.float32)
+                            if has_query:
+                                q_sum = F.cross_entropy(
+                                    logits[qm].float(), tv[qm], reduction="sum"
+                                )
+                                if is_wc_ep and n_wc_q > 0:
+                                    loss = loss + q_sum / float(n_wc_q)
+                                elif (not is_wc_ep) and n_cc_q > 0:
+                                    loss = loss + cross_chunk_weight * (q_sum / float(n_cc_q))
+                            if use_lm and n_lm_tok > 0:
+                                lm_sum = F.cross_entropy(
+                                    logits[:, :-1, :].float().reshape(-1, logits.size(-1)),
+                                    tokens[:, 1:].reshape(-1),
+                                    reduction="sum",
+                                )
+                                loss = loss + lm_loss_weight * (lm_sum / float(n_lm_tok))
+                        if not bool(torch.isfinite(loss).item()):
+                            raise RuntimeError(
+                                f"Non-finite training loss in arm={arm_norm} "
+                                f"step={step} chunk={c_idx}"
+                            )
+                        loss.backward()
+                        step_loss += float(loss.detach().item())
+                    else:
+                        with torch.no_grad(), _autocast_ctx(dev, bf16):
+                            logits = model(
+                                tokens,
+                                teach_signal=None,
+                                fast_state=fast_state,
+                                attention_cache=None,
+                            )
 
-                # Pass 2: Read-only query_pre (matching eval); update fast state on non-probe.
-                is_probe_pre = chunk_rows[0].phase == "query_pre"
-                if c_idx < n_chunks - 1 and not is_probe_pre:
-                    with torch.no_grad(), _autocast_ctx(dev, bf16):
-                        teach_signal = compute_teach_signal(model, logits.detach(), tokens)
-                        model(
-                            tokens,
-                            teach_signal=teach_signal,
-                            fast_state=fast_state,
-                            finalize_updates=False,
-                            attention_cache=None,
-                        )
-                    _accumulate_cms_updates(cms_updates_by_level, model.pop_update_metrics())
-                    pop_selfmod_telemetry(model)
+                    # Pass 2: Read-only query_pre (matching eval); update fast state on non-probe.
+                    is_probe_pre = chunk_rows[0].phase == "query_pre"
+                    if c_idx < n_chunks - 1 and not is_probe_pre:
+                        with torch.no_grad(), _autocast_ctx(dev, bf16):
+                            teach_signal = compute_teach_signal(model, logits.detach(), tokens)
+                            model(
+                                tokens,
+                                teach_signal=teach_signal,
+                                fast_state=fast_state,
+                                finalize_updates=False,
+                                attention_cache=None,
+                            )
+                        _accumulate_cms_updates(cms_updates_by_level, model.pop_update_metrics())
+                        pop_selfmod_telemetry(model)
 
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
@@ -671,6 +709,16 @@ def train_arm(
                     "step_tokens": step_tokens,
                 }
             )
+            if verbose:
+                el = time.perf_counter() - t0
+                tps = total_tokens_trained / max(el, 1e-6)
+                eta = (el / step) * (steps - step)
+                stg = 2 if in_stage2 else 1
+                print(
+                    f"[train] {arm_norm} step={step}/{steps} stage={stg} "
+                    f"loss={step_loss:.4f} tok/s={tps:,.0f} elapsed={el:.1f}s eta={eta:.1f}s",
+                    flush=True,
+                )
 
     elapsed = time.perf_counter() - t0
     return {

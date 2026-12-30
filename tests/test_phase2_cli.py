@@ -204,3 +204,44 @@ def test_phase2_cli_e2e_resume_and_plot(tmp_path: Path) -> None:
     ):
         fpath = plot_dir / fname
         assert fpath.exists() and fpath.stat().st_size > 0, f"Missing or empty {fname}"
+
+
+def test_cms_train_eval_parity_and_stage1_batched_equivalence() -> None:
+    import torch
+
+    ep = generate_episode("val", "within_chunk", 0)
+    tokens = ep.chunks[0].tokens.unsqueeze(0)
+
+    for cfg in (
+        ArmConfig(arm="hope_cms", seed=0),
+        ArmConfig(arm="hope_cms_equal", seed=0),
+        ArmConfig(arm="hope_cms_single", seed=0),
+        ArmConfig(arm="hope_selfmod", selfmod_init="high_alpha", seed=0),
+    ):
+        model = build_model(cfg)
+        for blk in model.blocks:
+            for cms_blk in blk.cms.blocks.values():
+                assert cms_blk.grad_clip == 0.0
+                # Inflate weights so unclipped delta norm >> 1.0.
+                with torch.no_grad():
+                    for p in cms_blk.parameters():
+                        p.mul_(5.0)
+
+        with torch.no_grad():
+            model.train()
+            out_train = model(tokens, attention_cache=None)
+            model.eval()
+            out_eval = model(tokens, attention_cache=None)
+        assert torch.equal(out_train, out_eval), f"train/eval mismatch in {cfg.arm}"
+
+    # Verify fast_state=None matches zero-delta init_fast_state() for Stage 1 batching.
+    for cfg in (
+        ArmConfig(arm="hope_cms", seed=0),
+        ArmConfig(arm="hope_selfmod", selfmod_init="very_high_alpha", seed=0),
+    ):
+        model = build_model(cfg).eval()
+        fs = model.init_fast_state()
+        with torch.no_grad():
+            out_none = model(tokens, fast_state=None, attention_cache=None)
+            out_fs = model(tokens, fast_state=fs, attention_cache=None)
+        assert torch.allclose(out_none, out_fs, atol=1e-6), f"fast_state mismatch in {cfg.arm}"

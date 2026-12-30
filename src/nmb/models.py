@@ -92,6 +92,22 @@ def _all_key_indices(vocab: Vocab = VOCAB) -> torch.Tensor:
     )
 
 
+def _disable_cms_train_only_clip(model: nn.Module) -> None:
+    """Disable CMSBlock's train-only delta clamp to match TransformerBlock and prevent eval blowup.
+
+    nested_learning.cms.CMSBlock clamps residual output delta to L2 norm <= 1.0 only when
+    `self.training` is True, turning it off in `model.eval()`. Setting `grad_clip=0.0`
+    keeps train() and eval() forward passes identical.
+    """
+    for block in getattr(model, "blocks", ()):
+        cms = getattr(block, "cms", None)
+        if cms is None:
+            continue
+        for cms_blk in cms.blocks.values():
+            if hasattr(cms_blk, "grad_clip"):
+                cms_blk.grad_clip = 0.0
+
+
 def _init_isotropic_tied_embeddings(
     model: HOPEModel,
     dim: int,
@@ -608,6 +624,7 @@ def build_model(cfg: ArmConfig) -> nn.Module:
             model.blocks = nn.ModuleList(
                 [HOPEAttentionBlock(block_cfg) for _ in range(cfg.num_layers)]
             )
+        _disable_cms_train_only_clip(model)
         _init_isotropic_tied_embeddings(model, cfg.dim, VOCAB)
         if cfg.freeze_key_embeddings:
             attach_key_embedding_freeze_hook(model, VOCAB)
@@ -675,6 +692,7 @@ def build_model(cfg: ArmConfig) -> nn.Module:
     model.blocks = nn.ModuleList(blocks)
     # Lock static FFN CMS so Arm 4 isolates pure SelfModifyingTitans dynamics.
     model.set_allowed_update_levels(set())
+    _disable_cms_train_only_clip(model)
     _init_isotropic_tied_embeddings(model, cfg.dim, VOCAB)
     if cfg.freeze_key_embeddings:
         attach_key_embedding_freeze_hook(model, VOCAB)
